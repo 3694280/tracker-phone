@@ -1,0 +1,238 @@
+
+
+<!--
+File: tracker.html
+Description: Open this on the phone's browser. It asks for an IMEI (or pick it from URL query string) and continuously uploads the device GPS coordinates to Firebase Realtime Database path: /phone_locations/{imei}
+REPLACE the firebaseConfig object with your Firebase project's web config. Use Realtime Database and set rules to allow writes for testing.
+Note: Mobile browsers may pause background tabs. For best results open the page in foreground or install as a PWA (Add to Home Screen).
+-->
+
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Phone Tracker (Tracker)</title>
+  <style>
+    body{font-family:Arial,Helvetica,sans-serif;margin:12px}
+    #log{white-space:pre-wrap;background:#f7f7f7;padding:10px;border-radius:6px;height:220px;overflow:auto}
+    input,button{padding:8px;margin:6px 0;width:100%}
+  </style>
+  <!-- Firebase (compat) SDKs -->
+  <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-app-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-database-compat.js"></script>
+</head>
+<body>
+  <h2>Phone Tracker — Tracker</h2>
+  <p>This page will upload your phone's location to Firebase under the IMEI key you provide.</p>
+
+  <label for="imei">IMEI or Identifier (enter or pass in URL as ?imei=...):</label>
+  <input id="imei" placeholder="Enter IMEI (e.g. 123456789012345)" />
+  <button id="startBtn">Start Tracking</button>
+  <button id="stopBtn" disabled>Stop</button>
+  <div id="status"></div>
+  <h4>Log</h4>
+  <div id="log">Not started</div>
+
+<script>
+  // ----- REPLACE THIS WITH YOUR FIREBASE CONFIG -----
+  const firebaseConfig = {
+    apiKey: "YOUR_API_KEY",
+    authDomain: "YOUR_PROJECT.firebaseapp.com",
+    databaseURL: "https://YOUR_PROJECT.firebaseio.com",
+    projectId: "YOUR_PROJECT",
+    storageBucket: "YOUR_PROJECT.appspot.com",
+    messagingSenderId: "SENDER_ID",
+    appId: "APP_ID"
+  };
+  // -------------------------------------------------
+
+  firebase.initializeApp(firebaseConfig);
+  const db = firebase.database();
+
+  const imeiInput = document.getElementById('imei');
+  const startBtn = document.getElementById('startBtn');
+  const stopBtn = document.getElementById('stopBtn');
+  const logEl = document.getElementById('log');
+  const statusEl = document.getElementById('status');
+
+  // Try to read imei from URL ?imei=...
+  const urlParams = new URLSearchParams(window.location.search);
+  const imeiFromUrl = urlParams.get('imei');
+  if (imeiFromUrl) imeiInput.value = imeiFromUrl;
+
+  let watchId = null;
+  let lastSent = 0;
+
+  function log(...args){
+    logEl.textContent = (new Date()).toLocaleTimeString() + ' - ' + args.join(' ') + '\n' + logEl.textContent;
+  }
+
+  function setStatus(s){ statusEl.textContent = s; }
+
+  async function sendLocation(imei, latitude, longitude, accuracy, heading, speed){
+    try{
+      await db.ref('phone_locations/' + imei).set({
+        latitude: latitude,
+        longitude: longitude,
+        accuracy: accuracy || null,
+        heading: heading || null,
+        speed: speed || null,
+        updated_at: new Date().toISOString()
+      });
+      lastSent = Date.now();
+      log('Sent ->', latitude.toFixed(6), longitude.toFixed(6));
+      setStatus('Last sent: ' + new Date().toLocaleTimeString());
+    }catch(e){
+      log('Send error', e && e.message ? e.message : e);
+      setStatus('Send failed');
+    }
+  }
+
+  startBtn.onclick = async ()=>{
+    const imei = (imeiInput.value || '').trim();
+    if (!imei){ alert('Enter an IMEI or identifier'); return; }
+
+    // Request permission in browsers that require it
+    if (!('geolocation' in navigator)){
+      alert('Geolocation not supported in this browser'); return;
+    }
+
+    try{
+      const perm = await navigator.permissions.query({name:'geolocation'}).catch(()=>null);
+      if (perm && perm.state === 'denied'){
+        alert('Location permission denied. Enable in browser settings.');
+        return;
+      }
+    }catch(e){}
+
+    // Start watchPosition for continuous updates
+    watchId = navigator.geolocation.watchPosition((pos)=>{
+      // throttle to ~ every 8-12s if updates are more frequent
+      const now = Date.now();
+      if (now - lastSent < 8000) return; // throttle
+      sendLocation(imei, pos.coords.latitude, pos.coords.longitude, pos.coords.accuracy, pos.coords.heading, pos.coords.speed);
+    }, (err)=>{
+      log('Position error: ' + err.message);
+    }, { enableHighAccuracy: true, maximumAge: 2000, timeout: 10000 });
+
+    // Also send an immediate one-shot position
+    navigator.geolocation.getCurrentPosition((pos)=>{
+      sendLocation(imei, pos.coords.latitude, pos.coords.longitude, pos.coords.accuracy, pos.coords.heading, pos.coords.speed);
+    }, (err)=>{ log('Initial pos error: ' + err.message); }, { enableHighAccuracy:true });
+
+    startBtn.disabled = true; stopBtn.disabled = false; imeiInput.disabled = true;
+    log('Tracking started');
+  };
+
+  stopBtn.onclick = ()=>{
+    if (watchId !== null) navigator.geolocation.clearWatch(watchId);
+    watchId = null; startBtn.disabled = false; stopBtn.disabled = true; imeiInput.disabled = false; setStatus('Stopped'); log('Tracking stopped');
+  };
+
+  // Attempt to keep running when tab is visible / hidden
+  document.addEventListener('visibilitychange', ()=>{
+    log('Visibility: ' + document.visibilityState);
+  });
+</script>
+</body>
+</html>
+
+
+<!--
+File: dashboard.html
+Description: Open on any laptop/browser. Enter the same IMEI used by tracker.html. This page listens to Firebase Realtime DB and shows a live marker on Google Maps.
+REPLACE firebaseConfig and GOOGLE_MAPS_API_KEY before use.
+-->
+
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Phone Tracker — Dashboard</title>
+  <style>
+    body{font-family:Arial,Helvetica,sans-serif;margin:0}
+    #controls{padding:12px;background:#fff;box-shadow:0 2px 6px rgba(0,0,0,0.15);z-index:2}
+    #map{width:100%;height:calc(100vh - 70px)}
+    input,button{padding:8px;margin-right:6px}
+    #info{margin-top:6px}
+  </style>
+  <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-app-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-database-compat.js"></script>
+  <script src="https://maps.googleapis.com/maps/api/js?key=YOUR_GOOGLE_MAPS_API_KEY"></script>
+</head>
+<body>
+  <div id="controls">
+    <input id="imeiInput" placeholder="Enter IMEI" />
+    <button id="trackBtn">Start Tracking</button>
+    <button id="stopBtn" disabled>Stop</button>
+    <span id="info"></span>
+  </div>
+  <div id="map"></div>
+
+<script>
+  // ----- REPLACE WITH YOUR FIREBASE CONFIG -----
+  const firebaseConfig = {
+    apiKey: "AIzaSyBox8TuSXTvK7qKWdaLvSzRR-bedY13bQs",
+    authDomain: "tracker.firebaseapp.com",
+    databaseURL: "https://tracker-32229-default-rtdb.firebaseio.com/",
+    projectId: "tracker-32229",
+    storageBucket: "YOUR_PROJECT.appspot.com",
+    messagingSenderId: "SENDER_ID",
+    appId: "1:182868336551:web:7c4351aeb38b81a5366082"
+  };
+  // ---------------------------------------------
+
+  firebase.initializeApp(firebaseConfig);
+  const db = firebase.database();
+
+  let map, marker = null, circle=null;
+  function initMap(){
+    map = new google.maps.Map(document.getElementById('map'), { center:{lat:27.700769,lng:85.30014}, zoom:14 });
+  }
+  window.onload = initMap;
+
+  const imeiInput = document.getElementById('imeiInput');
+  const trackBtn = document.getElementById('trackBtn');
+  const stopBtn = document.getElementById('stopBtn');
+  const info = document.getElementById('info');
+
+  let currentRef = null;
+
+  function startListening(imei){
+    if (currentRef) currentRef.off();
+    currentRef = db.ref('phone_locations/' + imei);
+    currentRef.on('value', snapshot => {
+      const data = snapshot.val();
+      if (!data) { info.textContent = 'No data for IMEI'; return; }
+      const lat = data.latitude, lng = data.longitude;
+      const pos = {lat: lat, lng: lng};
+
+      if (!marker) marker = new google.maps.Marker({position: pos, map: map, title: imei});
+      else marker.setPosition(pos);
+
+      if (data.accuracy && !isNaN(data.accuracy)){
+        if (!circle) circle = new google.maps.Circle({map: map, radius: data.accuracy});
+        circle.setCenter(pos); circle.setRadius(data.accuracy);
+      }
+
+      map.panTo(pos);
+      info.textContent = 'Last update: ' + (data.updated_at || '(unknown)');
+    });
+  }
+
+  trackBtn.onclick = ()=>{
+    const imei = imeiInput.value.trim(); if (!imei) { alert('Enter IMEI'); return; }
+    startListening(imei);
+    trackBtn.disabled = true; stopBtn.disabled = false; imeiInput.disabled=true;
+  };
+  stopBtn.onclick = ()=>{
+    if (currentRef) currentRef.off(); currentRef = null; if (marker) marker.setMap(null); marker=null; if (circle) circle.setMap(null); circle=null;
+    trackBtn.disabled = false; stopBtn.disabled = true; imeiInput.disabled=false; info.textContent='Stopped';
+  };
+</script>
+</body>
+</html>
+
+ 
